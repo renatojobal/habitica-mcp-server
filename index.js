@@ -1035,7 +1035,8 @@ async function runHttpServer() {
     }
   });
 
-  httpServer.listen(port, '0.0.0.0', () => {
+  // No host: binds dual-stack (IPv4 + IPv6), health checks hit localhost -> ::1
+  httpServer.listen(port, () => {
     console.error(`Habitica MCP server listening on :${port} (Streamable HTTP at /mcp)`);
   });
 
