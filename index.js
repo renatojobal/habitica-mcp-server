@@ -2,6 +2,9 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createServer as createHttpServer } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   CallToolRequestSchema,
   ErrorCode,
@@ -33,22 +36,31 @@ const habiticaClient = axios.create({
   headers: {
     'x-api-user': HABITICA_USER_ID,
     'x-api-key': HABITICA_API_TOKEN,
+    // Habitica rejects requests without x-client ("<user id>-<app name>")
+    'x-client': `${HABITICA_USER_ID}-habitica-mcp-server`,
     'Content-Type': 'application/json',
   },
 });
 
 // 创建 MCP 服务器
-const server = new Server(
-  {
-    name: 'habitica-mcp-server',
-    version: '0.0.1',
-  },
-  {
-    capabilities: {
-      tools: {},
+function createServer() {
+  const server = new Server(
+    {
+      name: 'habitica-mcp-server',
+      version: '0.0.1',
     },
-  }
-);
+    {
+      capabilities: {
+        tools: {},
+      },
+    }
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, listToolsHandler);
+  server.setRequestHandler(CallToolRequestSchema, callToolHandler);
+
+  return server;
+}
 
 // 工具定义
 const tools = [
@@ -478,14 +490,14 @@ const tools = [
 ];
 
 // 注册工具列表处理器
-server.setRequestHandler(ListToolsRequestSchema, async () => {
+const listToolsHandler = async () => {
   return {
     tools: tools,
   };
-});
+};
 
 // 注册工具调用处理器
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+const callToolHandler = async (request) => {
   const { name, arguments: args } = request.params;
 
   try {
@@ -579,7 +591,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const errorMessage = error.response?.data?.message || error.message || '未知错误';
     throw new McpError(ErrorCode.InternalError, `Habitica API 错误: ${errorMessage}`);
   }
-});
+};
 
 // 工具实现函数
 async function getUserProfile() {
@@ -953,10 +965,91 @@ async function scoreChecklistItem(taskId, itemId) {
 }
 
 // 启动服务器
-async function runServer() {
+async function runStdioServer() {
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await createServer().connect(transport);
   console.error('Habitica MCP 服务器已启动');
+}
+
+// Compare bearer tokens in constant time (hash first so lengths match)
+function isAuthorized(req, expectedToken) {
+  const header = req.headers.authorization || '';
+  const provided = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const a = createHash('sha256').update(provided).digest();
+  const b = createHash('sha256').update(expectedToken).digest();
+  return timingSafeEqual(a, b);
+}
+
+function sendJson(res, status, body, headers = {}) {
+  res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+  res.end(JSON.stringify(body));
+}
+
+// Streamable HTTP mode (stateless): a fresh server + transport per request
+async function runHttpServer() {
+  const authToken = process.env.MCP_AUTH_TOKEN;
+  if (!authToken) {
+    console.error(t('Error: Please set MCP_AUTH_TOKEN to run in HTTP mode', '错误: HTTP 模式需要设置 MCP_AUTH_TOKEN 环境变量'));
+    process.exit(1);
+  }
+  const port = Number(process.env.PORT) || 3000;
+
+  const httpServer = createHttpServer(async (req, res) => {
+    const { pathname } = new URL(req.url, 'http://localhost');
+
+    if (pathname === '/health') {
+      return sendJson(res, 200, { status: 'ok' });
+    }
+    if (pathname !== '/mcp') {
+      return sendJson(res, 404, { error: 'Not found' });
+    }
+    if (!isAuthorized(req, authToken)) {
+      return sendJson(res, 401, { error: 'Unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+    if (req.method !== 'POST') {
+      return sendJson(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed.' },
+        id: null,
+      }, { Allow: 'POST' });
+    }
+
+    try {
+      const server = createServer();
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      res.on('close', () => {
+        transport.close();
+        server.close();
+      });
+      await server.connect(transport);
+      await transport.handleRequest(req, res);
+    } catch (error) {
+      console.error('HTTP request failed:', error);
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          jsonrpc: '2.0',
+          error: { code: -32603, message: 'Internal server error' },
+          id: null,
+        });
+      }
+    }
+  });
+
+  httpServer.listen(port, '0.0.0.0', () => {
+    console.error(`Habitica MCP server listening on :${port} (Streamable HTTP at /mcp)`);
+  });
+
+  const shutdown = () => httpServer.close(() => process.exit(0));
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+async function runServer() {
+  if (process.env.MCP_TRANSPORT === 'http') {
+    await runHttpServer();
+  } else {
+    await runStdioServer();
+  }
 }
 
 runServer().catch((error) => {

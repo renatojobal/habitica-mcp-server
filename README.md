@@ -108,6 +108,25 @@ The server follows the MCP spec and works with any AI client that supports MCP. 
 }
 ```
 
+### Remote (Streamable HTTP) mode
+
+By default the server speaks stdio. Set `MCP_TRANSPORT=http` to serve MCP over Streamable HTTP instead, e.g. to self-host it behind a reverse proxy:
+
+| Variable | Description |
+|---|---|
+| `MCP_TRANSPORT` | `http` to enable HTTP mode (default: stdio) |
+| `MCP_AUTH_TOKEN` | Required in HTTP mode. Clients must send `Authorization: Bearer <token>` |
+| `PORT` | Port to listen on (default `3000`) |
+
+```bash
+MCP_TRANSPORT=http MCP_AUTH_TOKEN="$(openssl rand -hex 32)" npm start
+# or with Docker
+docker build -t habitica-mcp-server .
+docker run -p 3000:3000 -e HABITICA_USER_ID=... -e HABITICA_API_TOKEN=... -e MCP_AUTH_TOKEN=... habitica-mcp-server
+```
+
+The MCP endpoint is `POST /mcp`; `GET /health` is an unauthenticated health check.
+
 ### Example dialogue
 ```
 User: "Create a habit for learning Python"
